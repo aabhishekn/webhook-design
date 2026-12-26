@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Webhook design: AI chat history</title>
+<style>
+:root{color-scheme:light}body{margin:0;background:#f6f7f9;color:#1c2330;font:16px/1.6 system-ui,sans-serif}
+main{max-width:820px;margin:auto;padding:28px 16px 60px}h1{font-size:1.5rem;margin:0 0 6px}.note{color:#566072;margin:0 0 22px}
+article{background:#fff;border:1px solid #dde1e8;border-radius:10px;padding:14px 20px;margin:16px 0;overflow-wrap:anywhere}
+article.user{background:#e9f1ff;border-color:#c3d7f8}article h2{font-size:.85rem;margin:0 0 8px;color:#3b4a63}
+.raw{white-space:pre-wrap}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+details{background:#fff;border:1px solid #dde1e8;border-radius:8px;padding:8px 14px;margin:8px 0;font-size:.9rem}
+summary{cursor:pointer;color:#4a5568;overflow-wrap:anywhere}h4{margin:12px 0 4px;font-size:.8rem;color:#566072}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f4f7;padding:10px;border-radius:6px;margin:6px 0;font:.82rem/1.5 ui-monospace,Menlo,monospace}
+code{font:.87em ui-monospace,Menlo,monospace;background:#eef0f4;padding:1px 4px;border-radius:4px}pre code{background:none;padding:0}
+.tw{overflow-x:auto}td,th{border:1px solid #dde1e8;padding:4px 8px;text-align:left}table{border-collapse:collapse}
+</style></head><body><main>
+<h1>Webhook design: AI chat history</h1>
+<p class="note">Messages are in their original order. Click a tool step to open it. The AI's internal reasoning is not included.</p>
+<article class="user" data-n="0"><h2>User</h2><div class="raw">I am doing a system design for this problem: 1 TB/Day Webhooks : Catch 1 TB a day of incoming event pings, ignore duplicate retries so you dont process the same event twice, and save everything safely even if downstream services crash.
+
+I dont want you to design it for me. I will share my ideas, you point out what's wrong. keep answers short.
+
+1) My understanding : many senders send us small events. If they dont get our 200 they send the same event again so duplicates will happen. Once we reply 200 they wont resend so after that losing the event is our fault.
+
+2) My first idea:
+Sender -&gt; Receiver -&gt; Kafka -&gt; Worker -&gt; S3
+
+The receiver saves the event to Kafka and only then replies 200. A separate worker reads from Kafka and saves to S3. If S3 is down, events wait in Kafka.
+
+3) for duplicates i am thinking: 
+Same event means same sender + same event ID, because two senders can use the same ID. The worker checks the ID in Redis. If it is there skip. If not save to S3 first, then mark the ID in Redis. If it crashes in between, the event is processed again, but it writes the same S3 file name, so nothing is duplicated.
+
+what is wrong or missing in this flow and whyy?</div></article>
+<article class="ai" data-n="1"><h2>AI</h2><div class="md"><p>Core is right: 200 only after Kafka save, key = sender + event ID, S3 before Redis. Problems, biggest first:</p>
+<p><strong>Wrong</strong></p>
+<ol>
+<li><p><strong>One S3 file per event won&#39;t scale.</strong> At ~1 KB each, 1 TB = ~1 billion events/day (~12k/sec average, higher at peak). S3 PUTs alone cost ~$5,000/day, and billions of tiny files are painful to read. You need batching, but <strong>batching breaks your &quot;same file name&quot; trick</strong>: after a crash, the retried batch may hold different events, so it gets a different name or contents.</p>
+</li>
+<li><p><strong>Check-then-mark has a race.</strong> Two workers get the same event, both check Redis, both see nothing, both process. The same file name hides this today; batching exposes it.</p>
+</li>
+<li><p><strong>&quot;Once we reply 200 they won&#39;t resend&quot; is not fully true.</strong> Our 200 can get lost or arrive after their timeout, so duplicates come even for events we saved.</p>
+</li>
+</ol>
+<p><strong>Missing</strong></p>
+<ol start="4">
+<li><p><strong>What &quot;saved to Kafka&quot; means.</strong> If only one broker has the event when you reply 200 and that broker dies, the event is gone.</p>
+</li>
+<li><p><strong>When the worker commits its Kafka offset.</strong> Commit before the S3 write, then crash = lost event.</p>
+</li>
+<li><p><strong>Kafka&#39;s wait is limited.</strong> If S3 is down longer than Kafka retention, or disk fills, events are lost.</p>
+</li>
+<li><p><strong>Redis limits.</strong> A billion IDs/day can&#39;t stay forever. Expire too early and late retries pass as new. Also undecided: what happens if Redis is down or loses data?</p>
+</li>
+<li><p><strong>Kafka down.</strong> Receiver must return an error, not 200. Senders also stop retrying eventually, so a long outage still loses events.</p>
+</li>
+<li><p><strong>Downstream services aren&#39;t in your flow.</strong> Overwriting a file is harmless, but charging a card or sending an email twice is not. S3 naming doesn&#39;t protect those.</p>
+</li>
+<li><p><strong>Bad input.</strong> Fake senders (no signature check), events with no ID, and a broken event that crashes the worker on every retry and blocks everything behind it.</p>
+</li>
+</ol>
+<p>Fix #1 first, since it changes your dedup logic. Think about this: <strong>if a worker crashes mid-batch, how can the retry produce the exact same file name with the exact same events?</strong> Hint: look at what Kafka already gives every message.</p>
+</div></article>
+<article class="user" data-n="2"><h2>User</h2><div class="raw">ok for 1. kafka gives every message a partition and offset and these never change. so i will make fixed groups like partition 3 offset 0 to 9999 and use that as the s3 file name. if worker crashes it reads same offsets again and makes the same file with same name. i will commit the offset only after s3 save and redis marking is done
+
+but i see one problem here. if worker crashes after marking some ids in redis then on retry it will think its own events are duplicates and skip them. then it will overwrite the good file with less events and we lose data. so with the id i will also save its partition and offset in redis. same position means its just a retry so keep it. different position means real duplicate so skip it
+
+for 2. i will use sender + event id as kafka key so both copies go to same partition and only one worker handles them
+
+what breaks here and why</div></article>
+<article class="ai" data-n="3"><h2>AI</h2><div class="md"><p>Position check is right: it fixes the crash bug you found. Fixed ranges also cut S3 writes from ~1B to ~100k/day (~$0.50). Commit order is right too.</p>
+<p><strong>What breaks</strong></p>
+<ol>
+<li><p><strong>Duplicates inside the same batch get through.</strong> You mark Redis only after the S3 save. If copies sit at offsets 5 and 900, both check Redis before either is marked, so both go in the file. The same key doesn&#39;t help here: it puts both copies in one worker, but that worker still has to notice them.</p>
+</li>
+<li><p><strong>Quiet partitions get stuck.</strong> If a partition gets 6,000 events and traffic drops, the file never closes. Those events sit only in Kafka, and retention can delete them. The obvious fix, &quot;also flush after 60 seconds&quot;, breaks your naming: you save <code>0-5999</code>, crash before commit, and the retry now sees more events and saves <code>0-9999</code>. Two files now hold the same events.</p>
+</li>
+<li><p><strong>Offsets are only fixed within one topic&#39;s life.</strong> If you recreate the topic or move clusters, offsets restart at 0. New <code>partition 3, 0-9999</code> then <strong>overwrites the old good file</strong>, which is real data loss. Old Redis positions can also falsely match.</p>
+</li>
+<li><p><strong>Adding partitions changes key mapping.</strong> The original may be in partition 3 and its retry in partition 7. Redis still catches most of these, but if both are in progress at once, your #2 race is back.</p>
+</li>
+</ol>
+<p><strong>Smaller point</strong></p>
+<p>&quot;Only one worker&quot; isn&#39;t always true. During a rebalance, a slow old worker and the new one can both process the same range. Your fixed names make this mostly harmless, as both write the same file.</p>
+<p><strong>Still open from last time</strong></p>
+<ul>
+<li>Redis: how long do you keep IDs, and what does the worker do when Redis is down?</li>
+<li>Kafka: what must happen before &quot;saved&quot; counts as saved?</li>
+<li>Downstream: how do they avoid acting twice? A retry rewrites the S3 file, so anything triggered by new files can fire twice.</li>
+</ul>
+<p>Solve #2 next, as it&#39;s the hardest: <strong>how can you close a file early, but still make a retry after a crash close it at the exact same offset?</strong> Hint: the retry can&#39;t recompute a decision based on time, so what must happen to that decision before you write the file?</p>
+</div></article>
+<article class="user" data-n="4"><h2>User</h2><div class="raw">for 2. time based decision cant be repeated so i will save the decision before writing the file. when 60 sec is over worker first saves partition 3 start 0 end 5999 in a small db table. then it writes the s3 file then marks redis then commits offset. if it crashes the retry reads that row and closes at 5999 again even if more events came. topic + partition + start is unique key so if two workers try then only first one wins and the other one uses that same row
+
+for 1. i will keep a hashset of ids in memory while making the batch so second copy in same batch gets skipped
+
+for 3. i will add topic name and version in file name and also in redis position. so new topic starts with v2 and cant overwrite old files
+
+for 4. i will keep extra partitions from start and not change them. if i really need more then new topic
+
+downside is one extra db write per file but its only per batch not per event so its ok i think
+
+what breaks here and why</div></article>
+<article class="ai" data-n="5"><h2>AI</h2><div class="md"><p>Closing files is solved: saving the decision first is the right fix. The hashset works too. You&#39;re also right about cost: it&#39;s only a few DB writes per second.</p>
+<p><strong>What breaks</strong></p>
+<ol>
+<li><p><strong>Every close needs a row, not only the 60-second ones.</strong> Say a batch fills to 10,000, saves <code>0-9999</code> with no row, then crashes. The retry runs slowly, hits 60 seconds at offset 7000, and saves <code>0-7000</code>. Overlapping files again.</p>
+</li>
+<li><p><strong>The hashset covers only one batch.</strong> If the worker starts batch 2 while batch 1 is still uploading, batch 1&#39;s IDs aren&#39;t in Redis yet. A copy in batch 2 then gets through.</p>
+</li>
+<li><p><strong>Your DB key has no version.</strong> You added it to the file name and Redis, but the key is topic + partition + start. If the topic name stays the same, v2 finds v1&#39;s old row for start 0 and closes at the wrong place. It&#39;s fine if <code>v2</code> is part of the topic name.</p>
+</li>
+<li><p><strong>Moving to a new topic brings the race back.</strong> The original is in v1, its retry lands in v2, and two workers handle them at once. Also, if you stop reading v1 before it&#39;s empty, you lose events.</p>
+</li>
+<li><p><strong>A row doesn&#39;t mean the file exists.</strong> It&#39;s written before the S3 save, so anyone using this table as a list of files will find missing ones.</p>
+</li>
+</ol>
+<p><strong>Tradeoffs to know</strong></p>
+<ul>
+<li><strong>The DB is now a dependency.</strong> If it&#39;s down, no file can close. Events wait safely in Kafka, but only until retention runs out. If it loses a recent row in a failover, you get overlapping files again.</li>
+<li><strong>Extra partitions mean smaller files.</strong> With 1,000 partitions, each gets ~12 events/sec, so the 60-second timer closes almost every file at ~700 events. That&#39;s ~1.4M files/day instead of ~100k.</li>
+</ul>
+<p><strong>Still open:</strong> Redis limits and failure, what &quot;saved to Kafka&quot; means, downstream acting twice, and bad events blocking a partition.</p>
+<p>Take Redis next, since all your dedup depends on it. At ~100 bytes per ID, it&#39;s ~100 GB per day of history. <strong>How many days do you keep, and what decides that number? And if Redis crashes and loses the last 5 minutes of IDs, does the worker stop or continue, and what goes wrong either way?</strong></p>
+</div></article>
+<article class="user" data-n="6"><h2>User</h2><div class="raw">small ones first. 1. every close will save a row not only the 60 sec one. 2. worker will start marking next batch only after the last batch ids are in redis. 3. v2 will be part of the topic name itself. 4. i will read v1 till its empty and only then start v2 worker. 5. row will have a status writing or done so readers only use done files
+
+for redis. days to keep = longest sender retry time + max time event can wait in our kafka. i am assuming 3 days retry + 1 day extra so 4 days which is around 400 GB. so redis will be split on many machines with replicas
+
+if redis is down worker stops. events wait in kafka so its only a delay. if we continue then duplicates go through and thats harder to fix later
+
+if redis loses last 5 min then its worse because worker will not even know. so after any redis failover i pause the worker and read last 10 min from kafka again and fill the ids back in redis then continue
+
+what breaks here and why</div></article>
+<article class="ai" data-n="7"><h2>AI</h2><div class="md"><p>Stopping when Redis is down is the right call, and so is your formula for days to keep. The refill is the weak part.</p>
+<p><strong>What breaks in the refill</strong></p>
+<ol>
+<li><p><strong>&quot;Last 10 min of Kafka&quot; can be the wrong 10 minutes.</strong> Redis lost the IDs you <em>processed</em> in the last 5 minutes. If the worker is 2 hours behind, those events <em>arrived</em> 2 hours ago, so you refill the wrong ones. Count back from your committed offset, not from now. While catching up, 5 minutes of processing can also cover an hour of arrivals.</p>
+</li>
+<li><p><strong>The refill can overwrite good entries.</strong> Say the original is at offset 5 and an unprocessed copy is at 90000. If the refill writes 90000 over 5, the worker later sees &quot;same position, just a retry&quot; and keeps the duplicate. Never overwrite an existing ID, and stop at the committed offset.</p>
+</li>
+<li><p><strong>How does the worker learn a failover happened?</strong> Redis can switch to a replica in seconds, and the client may just reconnect. The worker carries on without pausing.</p>
+</li>
+<li><p><strong>Losing a whole shard needs 4 days of IDs, not 10 minutes.</strong> Kafka may not hold that much. What else in your design already stores every ID?</p>
+</li>
+</ol>
+<p><strong>What breaks in the sizing</strong></p>
+<ol start="5">
+<li><p><strong>Your 1 extra day must match Kafka retention.</strong> If Kafka keeps 7 days and an outage lasts 3, retries can be processed after their IDs expired. If Kafka keeps only 1 day, a longer outage loses events.</p>
+</li>
+<li><p><strong>400 GB is low.</strong> My 100 bytes didn&#39;t include the position you now store. Expect maybe 150-200 bytes, so 600-800 GB, doubled with one replica. If Redis is set to evict when full, it silently drops IDs.</p>
+</li>
+<li><p><strong>One dead shard stops everyone.</strong> Each batch has thousands of IDs spread over all shards, so every worker needs every shard.</p>
+</li>
+</ol>
+<p><strong>Small ones:</strong> 1 and 3 are good.</p>
+<ul>
+<li><strong>#2:</strong> the next batch must wait before <em>checking</em> Redis, not only before marking.</li>
+<li><strong>#4:</strong> switch all receivers to v2 first, or v1 is never really empty.</li>
+<li><strong>#5:</strong> set <code>done</code> after the S3 save. If a retry finds <code>done</code>, it must still finish the Redis marks before committing.</li>
+</ul>
+<p>Next is the promise behind your 200: <strong>Kafka keeps copies on several brokers. What must be true before you reply 200, so one broker dying a second later loses nothing? And what does the receiver do when that can&#39;t be met?</strong></p>
+</div></article>
+<article class="user" data-n="8"><h2>User</h2><div class="raw">refill fixes. i will count back from the committed offset not from now and stop at the committed offset. i will write an id only if its not already there so the good entry never gets replaced. before every batch worker checks if redis master changed. if yes then pause and refill first. if full shard is lost then i rebuild ids from s3 files because all events are there. it will be slow but correct
+
+sizing. days to keep = sender retry time + kafka retention. so 3 days retry + 3 days kafka = 6 days. at 200 bytes its around 1.2 TB and 2.4 TB with replica. eviction will be off so redis gives error and doesnt drop ids silently. this is costly so i will compare it with a disk based store in the doc. one dead shard stopping everyone is a known limit. events still wait in kafka
+
+small ones agreed. next batch waits before checking also. receivers move to v2 first. and if row is done retry still finishes redis marks before commit
+
+for kafka. 3 copies with acks all and min insync replicas 2. so i reply 200 only when at least 2 brokers have it. if one dies other still has it. if this cant be met receiver gives 503 and sender retries. if kafka is down longer than sender retry time then we lose events and i will write that as a known limit
+
+what breaks here
+
+
+ now</div></article>
+<article class="ai" data-n="9"><h2>AI</h2><div class="md"><p>The Kafka settings are right, and so is replying 200 only after them. The sizing math checks out too.</p>
+<p><strong>What breaks in Kafka</strong></p>
+<ol>
+<li><p><strong>Your known limit is too optimistic.</strong> For dedup you use the <em>longest</em> sender retry time, but for loss the <em>shortest</em> one matters. Some senders give up within hours, and some, like GitHub, don&#39;t retry automatically at all. For those, a single 503 can lose the event.</p>
+</li>
+<li><p><strong>Two copies can die together.</strong> Kafka replies once brokers have the event in memory, not necessarily on disk. If both are in the same zone and it loses power, the event is gone. Spread the copies across zones.</p>
+</li>
+<li><p><strong>An out-of-date broker must never become leader.</strong> Keep unclean leader election off. Otherwise you lose events you already replied 200 for, and offsets get reused, which breaks your file names.</p>
+</li>
+<li><p><strong>A slow Kafka is worse than a dead one.</strong> The Kafka client can keep trying for 2 minutes by default, while senders often give up within seconds. Requests pile up until the receiver dies. It needs a short timeout, then 503.</p>
+</li>
+</ol>
+<p><strong>What breaks in Redis recovery</strong></p>
+<ol start="5">
+<li><p><strong>Checking only before the batch leaves a gap.</strong> If failover happens after the check but before the ID lookups, duplicates get through. Check again after the lookups, before writing the file.</p>
+</li>
+<li><p><strong>&quot;Master changed&quot; misses some cases.</strong> A master can restart empty and still be the same master. A new worker also has no old value to compare with, so where do you save it?</p>
+</li>
+<li><p><strong>The S3 rebuild needs the offset inside each event.</strong> You skip duplicates, so line 50 in a file isn&#39;t always start + 50. With wrong offsets, a retry can treat its own events as duplicates, which is the data loss bug you found earlier. Also, IDs for one shard are spread across all files, so you read about 6 TB.</p>
+</li>
+</ol>
+<p><strong>For the doc:</strong> don&#39;t compare only cost. The refill, master check and S3 rebuild exist mostly because Redis can lose recent writes. A replicated disk store that confirms writes safely removes most of that. Is Redis&#39;s speed worth it when you check IDs in batches?</p>
+<p>Next is downstream: <strong>say a service reads your <code>done</code> files and charges a card for each event. It crashes halfway through a file. What happens on restart, and whose job is it to prevent the double charge: yours or theirs?</strong></p>
+</div></article>
+<article class="user" data-n="10"><h2>User</h2><div class="raw">big change first. you are right redis is not worth it here. i check ids in batches so i dont need that speed. i will move ids to dynamodb because it keeps copies in many zones and doesnt lose confirmed writes. so refill and master check and s3 rebuild all go away. file rows also go there. old ids expire with ttl. downside is cost and little slower
+
+for kafka. 3 copies in 3 different zones and unclean leader election off. receiver waits max 2 sec. if kafka doesnt confirm then it saves the event directly in s3 backup folder and replies 200. a small job puts them in kafka later. if kafka had saved it also then its just a duplicate and dedup handles it. 503 only if both fail
+
+for downstream. on restart service reads the file again so it can charge twice. my job is to give every event at least once with same id. their job is to make the action safe to repeat. for card they send sender + event id as idempotency key to payment provider so it charges only once. i cant promise exactly once for things outside my system
+
+what breaks here and why</div></article>
+<article class="ai" data-n="11"><h2>AI</h2><div class="md"><p>DynamoDB is a good move. All three Redis recovery steps do go away, but keep the position check, hashset and file rows. The S3 backup also fixes the senders who never retry.</p>
+<p><strong>What breaks in DynamoDB</strong></p>
+<ol>
+<li><p><strong>Default reads can be stale.</strong> A normal read can miss an ID you just wrote, so a duplicate gets through. Ask for strongly consistent reads.</p>
+</li>
+<li><p><strong>Batch calls can partly fail.</strong> DynamoDB returns the items it didn&#39;t handle. If you treat an unread ID as &quot;not found&quot;, a duplicate gets in. If you ignore an unwritten ID, its next copy gets in. Retry until none are left.</p>
+</li>
+<li><p><strong>&quot;First one wins&quot; isn&#39;t the default.</strong> A plain put overwrites the existing file row. It needs a &quot;only if not exists&quot; condition.</p>
+</li>
+<li><p><strong>Batching doesn&#39;t cut the cost.</strong> You pay per item, so 1B IDs/day is roughly $700+/day on demand for reads and writes. Check current prices and put the number in the doc.</p>
+</li>
+</ol>
+<p><strong>What breaks in the S3 backup</strong></p>
+<ol start="5">
+<li><p><strong>One file per event is back</strong>, at the worst time. S3 allows about 3,500 writes/sec per prefix before it scales up, and you have 12k+/sec.</p>
+</li>
+<li><p><strong>Waiting 2 seconds on every request hurts.</strong> At 12k/sec, that&#39;s ~24,000 requests stuck at once. After several failures, stop trying Kafka for a while and go straight to S3.</p>
+</li>
+<li><p><strong>Backup time isn&#39;t in your 6 days.</strong> If events sit there for 2 days, their IDs can expire before a late copy arrives. Add the maximum backup wait.</p>
+</li>
+<li><p><strong>The small job now protects events you already replied 200 for.</strong> It must delete a backup only after Kafka confirms, and you need an alert if it stops.</p>
+</li>
+</ol>
+<p><strong>What breaks downstream</strong></p>
+<p>Your split of responsibility is right. But <strong>payment providers don&#39;t keep idempotency keys forever</strong>. Stripe can drop them after about 24 hours, so a file re-read 3 days later can charge again. The service also needs its own record of charged IDs.</p>
+<p>Also write in the doc that you <strong>don&#39;t guarantee order</strong>: &quot;paid&quot; can arrive before &quot;created&quot;.</p>
+<p>Last gap is bad input: <strong>what do you do with a fake sender, an event with no ID, and an event that crashes the worker every time? For each one, where do you catch it, and do you reply 200?</strong></p>
+</div></article>
+<article class="user" data-n="12"><h2>User</h2><div class="raw">dynamodb. strongly consistent reads. retry the unprocessed items until none left. file row will have only if not exists condition. cost is around 700+ dollar per day so i will put it in doc after checking current price
+
+s3 backup. each receiver will group events for around 100 ms and write one file and then reply 200 to all of them. so no one file per event. after few kafka failures receiver stops trying kafka for some time and goes direct to s3. backup file gets deleted only after kafka confirms and there is alert if the job stops or files get old. days to keep ids = sender retry + kafka retention + max backup wait
+
+downstream. service keeps its own record of charged ids also because provider key can expire. and i will write that order is not guaranteed
+
+bad input. fake sender is caught in receiver by signature check. reply 401 and dont save. no event id then receiver uses hash of body as id and replies 200. but i will not drop the second one i will mark it maybe duplicate because two real events can have same body. event which crashes worker is already 200 so we cant lose it. try 3 times then move to dead letter queue and alert and go ahead. try count is saved in dynamodb because memory is gone after crash
+
+i think design is enough now. tell me only the big problems which can lose data or process twice. small things i will write in known limits</div></article>
+<article class="ai" data-n="13"><h2>AI</h2><div class="md"><p>Agreed, the design is enough. The core flow holds up. Only three big problems are left, and all three can lose events you already replied 200 for:</p>
+<ol>
+<li><p><strong>Kafka client defaults work against you.</strong></p>
+<ul>
+<li><strong>Auto-commit</strong> is usually on, so offsets can be committed before your S3 save. A crash then skips those events. Turn it off.</li>
+<li><strong>Start position</strong> usually defaults to &quot;latest&quot; when there is no committed offset. Your v2 plan hits exactly this: receivers write to v2 first and the worker starts later, so it skips everything already there. Set it to &quot;earliest&quot;.</li>
+</ul>
+</li>
+<li><p><strong>The dead letter queue (DLQ) can lose events.</strong></p>
+<ul>
+<li><strong>Order:</strong> confirm the DLQ write before committing the offset.</li>
+<li><strong>Don&#39;t mark its ID as processed.</strong> Otherwise, when you fix the bug and replay the event through Kafka, it comes back at a new offset, looks like a duplicate and gets skipped forever.</li>
+<li><strong>Finding the bad event:</strong> if the worker dies in a batch of 10,000, you don&#39;t know which event did it. Count tries per batch, then go one by one after 3 failures.</li>
+<li><strong>Count only bad events.</strong> If S3 or DynamoDB is down, wait. Otherwise an outage sends good events to the DLQ.</li>
+</ul>
+</li>
+<li><p><strong>Nothing warns you when the worker falls behind.</strong> If it&#39;s stuck for 3 days, Kafka silently deletes unsaved events. Alert when the oldest unsaved event is a few hours old, not close to 3 days.</p>
+</li>
+</ol>
+<p><strong>For known limits:</strong></p>
+<ul>
+<li>Order is not guaranteed.</li>
+<li>Events are lost if the worker, S3 or DynamoDB is down longer than Kafka retention.</li>
+<li>Events can be lost if Kafka and the S3 backup are both down and the sender doesn&#39;t retry for long enough.</li>
+<li>A copy that arrives after its ID expires is processed again.</li>
+<li>&quot;Maybe duplicate&quot; events share the same ID, so a downstream service that checks IDs will drop the second one, even if it was real.</li>
+<li>A downstream service can act twice if it crashes after the action but before recording it, and restarts after the provider&#39;s key has expired.</li>
+</ul>
+<p>Fix those three and start writing the doc.</p>
+</div></article>
+<article class="user" data-n="14"><h2>User</h2><div class="raw">agree with all 3
+
+1. auto commit off and start position earliest
+2. bad event goes to DLQ first and only after its confirmed i commit the offset. i will not mark its id as done so i can replay it later. tries are counted per batch and after 3 fails worker goes one by one to find the bad one. if s3 or dynamodb is down then worker just waits and doesnt count it as a try
+3. alert when oldest unsaved event is 2 hours old
+
+one fix for maybe duplicate. second one gets its own id as hash + partition + offset so downstream doesnt drop it. put the other points in known limits
+
+now the deliverable is: a design document in Markdown, and the complete AI chat history in HTML format inside a repository.
+
+step 1. create a git repo named webhook-design with README.md, design.md and a chat-history folder. keep it local for now, dont push anything
+
+step 2. write design.md using only what we decided in this chat. dont add new ideas. if something is missing or not decided then ask me first
+
+sections:
+1. problem and assumptions
+2. scale numbers
+3. final flow with a mermaid diagram
+4. journey of one event step by step
+5. how duplicates are handled and what happens in each crash case
+6. failures: kafka, s3, dynamodb, bad events
+7. choices and tradeoffs. include why i started with redis and then removed it
+8. cost
+9. known limits
+
+for every choice write what i chose, why, and the downside. simple english, short sentences, no em dashes. keep it around 3 to 4 pages. mark any number that is an assumption
+
+step 3. dont make the chat history now. we will do it at the end so nothing is missed</div></article>
+<article class="ai" data-n="15"><h2>AI</h2><div class="md"><p>Setting up the repo and checking current AWS prices first. After that I&#39;ll ask you about the few things we never decided, before I write anything.</p>
+</div></article>
+<details data-n="16"><summary>Tool call: mcp__ccd_turn__update_plan</summary><h4>intro</h4><pre>I'll create the local repo, check prices, ask you about undecided points, then write design.md.</pre><h4>scope</h4><pre>first_task</pre><h4>items</h4><pre>[
+  {
+    &quot;content&quot;: &quot;Create local webhook-design repo&quot;,
+    &quot;status&quot;: &quot;in_progress&quot;
+  },
+  {
+    &quot;content&quot;: &quot;Check current AWS prices&quot;,
+    &quot;status&quot;: &quot;pending&quot;
+  },
+  {
+    &quot;content&quot;: &quot;Ask about undecided points&quot;,
+    &quot;status&quot;: &quot;pending&quot;
+  },
+  {
+    &quot;content&quot;: &quot;Write design.md and README.md&quot;,
+    &quot;status&quot;: &quot;pending&quot;
+  },
+  {
+    &quot;content&quot;: &quot;Check doc against chat decisions&quot;,
+    &quot;status&quot;: &quot;pending&quot;
+  }
+]</pre></details>
+<details data-n="17"><summary>Tool result: mcp__ccd_turn__update_plan</summary><pre>Plan shown (5 steps).</pre></details>
+<details data-n="18"><summary>Tool call: Bash</summary><h4>command</h4><pre>if [ -e webhook-design ]; then echo EXISTS; ls -la webhook-design; else mkdir -p webhook-design/chat-history &amp;&amp; git init -b main webhook-design &amp;&amp; touch webhook-design/chat-history/.gitkeep; fi; cat /Users/[name]/.claude/projects/-Users-[name]-myproject/memory/feedback_general.md /Users/[name]/.claude/projects/-Users-[name]-myproject/memory/feedback_no_coauthor.md</pre><h4>description</h4><pre>Create local git repo and read saved preferences</pre></details>
+<details data-n="19"><summary>Tool call: ToolSearch</summary><h4>query</h4><pre>select:WebSearch</pre></details>
+<details data-n="20"><summary>Tool result: Bash</summary><pre>Initialized empty Git repository in /Users/[name]/myproject/webhook-design/.git/
+[private notes from another file, not included]</pre></details>
+<details data-n="21"><summary>Tool result: ToolSearch</summary><pre>[tool loaded: WebSearch]</pre></details>
+<details data-n="22"><summary>Tool call: mcp__ccd_turn__update_plan</summary><h4>advance</h4><pre>true</pre></details>
+<details data-n="23"><summary>Tool result: mcp__ccd_turn__update_plan</summary><pre>Plan updated: step 2 of 5 is in progress.</pre></details>
+<details data-n="24"><summary>Tool call: WebSearch</summary><h4>query</h4><pre>DynamoDB on-demand pricing us-east-1 per million write request units read request units storage per GB-month</pre><h4>mode</h4><pre>standard</pre><h4>allowed_domains</h4><pre>[
+  &quot;aws.amazon.com&quot;
+]</pre></details>
+<details data-n="25"><summary>Tool call: WebSearch</summary><h4>query</h4><pre>Amazon S3 Standard pricing us-east-1 PUT request per 1,000 storage per GB month first 50 TB</pre><h4>mode</h4><pre>standard</pre><h4>allowed_domains</h4><pre>[
+  &quot;aws.amazon.com&quot;
+]</pre></details>
+<details data-n="26"><summary>Tool result: WebSearch</summary><pre>Web search results for query: &quot;Amazon S3 Standard pricing us-east-1 PUT request per 1,000 storage per GB month first 50 TB&quot;
+
+Links: [{&quot;title&quot;:&quot;S3 Pricing&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/s3/pricing/&quot;},{&quot;title&quot;:&quot;S3 Pricing&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/s3/pricing/?p=pm&amp;amp%3Bc=s3&amp;amp%3Bz=4&quot;},{&quot;title&quot;:&quot;Cost example 1 - Live Streaming on AWS with Amazon S3&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/solutions/latest/live-streaming-on-aws-with-amazon-s3/cost-example-1.html&quot;},{&quot;title&quot;:&quot;Amazon S3 FAQs - Cloud Object Storage - AWS&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/s3/faqs/?nc1=h_ls&quot;},{&quot;title&quot;:&quot;Cost - Automated Security Response on AWS&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/solutions/latest/automated-security-response-on-aws/cost.html&quot;},{&quot;title&quot;:&quot;Implementation Guide Live Streaming on AWS with Amazon S3&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/pdfs/solutions/latest/live-streaming-on-aws-with-amazon-s3/live-streaming-on-aws-with-amazon-s3.pdf&quot;},{&quot;title&quot;:&quot;Monitor data transfer costs related to Amazon S3 Replication&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/storage/monitor-data-transfer-costs-related-to-amazon-s3-replication/&quot;},{&quot;title&quot;:&quot;Cost - Data Transfer Hub&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/solutions/latest/data-transfer-hub/cost.html&quot;},{&quot;title&quot;:&quot;Cost Model - AWS Storage Services Overview&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/whitepapers/latest/aws-storage-services-overview/cost-model.html&quot;},{&quot;title&quot;:&quot;CDN Pricing, Plans &amp; Free Tier - Amazon CloudFront - AWS&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/cloudfront/pricing/&quot;}]
+
+The search turned up consistent figures for S3 Standard in us-east-1, though none came directly from the current pricing table.
+
+- **Storage:** AWS Solutions guidance says the first 50 TB is $0.023 per GB per month. A Live Streaming guide with the same us-east-1 rate also applies it to the first 50 Terabytes (TB) stored in the bucket.
+- **PUT requests:** The same sources list PUT, COPY, POST, and LIST requests at $0.005 per 1,000 requests ($0.005 per 1,000 PUT, COPY, POST, LIST requests).
+
+The AWS S3 pricing page appeared in results, but its snippets showed only the S3 Tables and S3 Vectors rates, not the Standard table. The $0.023 and $0.005 figures come from third-party AWS solution guides, which may be dated, so confirm them on aws.amazon.com/s3/pricing before relying on them for billing or estimates.
+
+
+REMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks.</pre></details>
+<details data-n="27"><summary>Tool result: WebSearch</summary><pre>Web search results for query: &quot;DynamoDB on-demand pricing us-east-1 per million write request units read request units storage per GB-month&quot;
+
+Links: [{&quot;title&quot;:&quot;Amazon DynamoDB Pricing&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/dynamodb/pricing/&quot;},{&quot;title&quot;:&quot;Amazon DynamoDB - How AWS Pricing Works&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/whitepapers/latest/how-aws-pricing-works/amazon-dynamodb.html&quot;},{&quot;title&quot;:&quot;Cost-effective bulk processing with Amazon DynamoDB&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/database/cost-effective-bulk-processing-with-amazon-dynamodb/&quot;},{&quot;title&quot;:&quot;Cost - Automated Security Response on AWS&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/solutions/latest/automated-security-response-on-aws/cost.html&quot;},{&quot;title&quot;:&quot;Run DuckDB analytics on your Amazon DynamoDB data with zero-ETL&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/database/run-duckdb-analytics-on-your-amazon-dynamodb-data-with-zero-etl/&quot;},{&quot;title&quot;:&quot;Exploring Data Transfer Costs for AWS Network Load Balancers&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/networking-and-content-delivery/exploring-data-transfer-costs-for-aws-network-load-balancers/&quot;},{&quot;title&quot;:&quot;Amazon DynamoDB&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/machine-learning/category/database/amazon-dynamodb/feed/&quot;},{&quot;title&quot;:&quot;Evaluate your costs at the table level - Amazon DynamoDB&quot;,&quot;url&quot;:&quot;https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/CostOptimization_TableLevelCostAnalysis.html&quot;},{&quot;title&quot;:&quot;DynamoDB&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/aws/dynamodb-price-reduction-and-new-reserved-capacity-model/&quot;},{&quot;title&quot;:&quot;Optimize the storage costs of your workloads with Amazon DynamoDB Standard-IA table class&quot;,&quot;url&quot;:&quot;https://aws.amazon.com/blogs/database/optimize-the-storage-costs-of-your-workloads-with-amazon-dynamodb-standard-ia-table-class/&quot;}]
+
+The search turned up consistent current us-east-1 rates from AWS's own pages, with one outdated third-party figure that conflicts.
+
+- **Write requests:** The AWS pricing page's worked examples price on-demand writes at $0.6250 per million writes. An AWS database blog post likewise uses $0.625 per million for us-east-1 on-demand writes.
+- **Read requests:** The same pricing page examples use $0.125 per million reads, and the AWS blog's scan example uses the same figure.
+- **Storage:** Standard table class storage is $0.25 per GB per month beyond the free tier, and $0.25 per GB in the us-east-1 region is confirmed in the DynamoDB cost documentation. The first 25 GB is free for Standard tables, per the pricing page.
+- **Unit sizes:** WRUs are consumed in 1 KB increments. RRUs are consumed in 4 KB increments.
+- **Conflicting figure:** An AWS Solutions doc lists $1.25 per 1 million write request units and $0.25 per 1 million read request units. That is far above the current pricing-page rates, so it is likely outdated and should not be used for current estimates.
+
+The official pricing page (aws.amazon.com/dynamodb/pricing/) is the authoritative source, and its snippet is about nine days old. I did not check regional or Standard-IA variants beyond what appeared in the results.
+
+
+REMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks.</pre></details>
+<details data-n="28"><summary>Tool call: mcp__ccd_turn__update_plan</summary><h4>advance</h4><pre>true</pre></details>
+<details data-n="29"><summary>Tool result: mcp__ccd_turn__update_plan</summary><pre>Plan updated: step 3 of 5 is in progress.</pre></details>
+<details data-n="30" open><summary>AI asked questions</summary><h4>questions</h4><pre>[
+  {
+    &quot;question&quot;: &quot;What is the longest time an event may wait in the S3 backup folder? We decided: days to keep IDs = 3 days sender retry + 3 days Kafka retention + this number, but never picked it.&quot;,
+    &quot;header&quot;: &quot;Backup wait&quot;,
+    &quot;multiSelect&quot;: false,
+    &quot;options&quot;: [
+      {
+        &quot;label&quot;: &quot;1 day (Recommended)&quot;,
+        &quot;description&quot;: &quot;IDs kept for 7 days, about 1.4 TB in DynamoDB. The alert on old backup files gives you a day to fix the job.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;2 days&quot;,
+        &quot;description&quot;: &quot;IDs kept for 8 days, about 1.6 TB. More time to fix a broken job, for example over a weekend.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;3 days&quot;,
+        &quot;description&quot;: &quot;IDs kept for 9 days, about 1.8 TB. The safest, with a little more storage cost.&quot;
+      }
+    ]
+  },
+  {
+    &quot;question&quot;: &quot;How many Kafka partitions? You said extra from the start and never change them, but gave no number. At about 12,000 events/sec, this sets how big each S3 file is.&quot;,
+    &quot;header&quot;: &quot;Partitions&quot;,
+    &quot;multiSelect&quot;: false,
+    &quot;options&quot;: [
+      {
+        &quot;label&quot;: &quot;100 (Recommended)&quot;,
+        &quot;description&quot;: &quot;About 116 events/sec each. The 60-second timer closes files at about 7,000 events, so about 144,000 files/day.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;60&quot;,
+        &quot;description&quot;: &quot;About 193 events/sec each. Files fill to 10,000 events, so about 100,000 files/day, but at most 60 workers can run.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;200&quot;,
+        &quot;description&quot;: &quot;About 58 events/sec each. Files close at about 3,500 events, so about 288,000 files/day, with more room to grow.&quot;
+      }
+    ]
+  },
+  {
+    &quot;question&quot;: &quot;Where does the dead letter queue (DLQ) store bad events? We said the write must be confirmed before the offset commit, but not where it goes.&quot;,
+    &quot;header&quot;: &quot;DLQ location&quot;,
+    &quot;multiSelect&quot;: false,
+    &quot;options&quot;: [
+      {
+        &quot;label&quot;: &quot;S3 folder (Recommended)&quot;,
+        &quot;description&quot;: &quot;Bad events stay until someone fixes and replays them. Nothing expires on its own.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;Separate Kafka topic&quot;,
+        &quot;description&quot;: &quot;Easy to replay, but events are deleted when that topic's retention ends, unless you set it much longer.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;DynamoDB table&quot;,
+        &quot;description&quot;: &quot;Easy to look up one event, but an item can be at most 400 KB, so a very large event would not fit.&quot;
+      }
+    ]
+  },
+  {
+    &quot;question&quot;: &quot;What peak traffic should the doc assume? We only said peak is higher than the average of about 12,000 events/sec.&quot;,
+    &quot;header&quot;: &quot;Peak traffic&quot;,
+    &quot;multiSelect&quot;: false,
+    &quot;options&quot;: [
+      {
+        &quot;label&quot;: &quot;5x average (Recommended)&quot;,
+        &quot;description&quot;: &quot;About 60,000 events/sec. Leaves room for the wave of retries after an outage.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;3x average&quot;,
+        &quot;description&quot;: &quot;About 36,000 events/sec. A normal daily peak, with less room for retry waves.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;Not decided&quot;,
+        &quot;description&quot;: &quot;The doc will say peak must be measured, with no number.&quot;
+      }
+    ]
+  }
+]</pre></details>
+<details data-n="31" open><summary>User answered</summary><pre>Your questions have been answered: &quot;What is the longest time an event may wait in the S3 backup folder? We decided: days to keep IDs = 3 days sender retry + 3 days Kafka retention + this number, but never picked it.&quot;=&quot;1 day (Recommended)&quot;, &quot;How many Kafka partitions? You said extra from the start and never change them, but gave no number. At about 12,000 events/sec, this sets how big each S3 file is.&quot;=&quot;100 (Recommended)&quot;, &quot;Where does the dead letter queue (DLQ) store bad events? We said the write must be confirmed before the offset commit, but not where it goes.&quot;=&quot;S3 folder (Recommended)&quot;, &quot;What peak traffic should the doc assume? We only said peak is higher than the average of about 12,000 events/sec.&quot;=&quot;5x average (Recommended)&quot;. You can now continue with these answers in mind.</pre></details>
+<details data-n="32"><summary>Tool call: mcp__ccd_turn__update_plan</summary><h4>advance</h4><pre>true</pre></details>
+<details data-n="33"><summary>Tool result: mcp__ccd_turn__update_plan</summary><pre>Plan updated: step 4 of 5 is in progress.</pre></details>
+<details data-n="34"><summary>Tool call: Write</summary><h4>file_path</h4><pre>/Users/[name]/myproject/webhook-design/design.md</pre><h4>content</h4><pre># Webhook Ingestion Design: 1 TB per Day
+
+Numbers marked **(A)** are assumptions. They are not measured.
+
+## 1. Problem and assumptions
+
+Many senders send us small events (webhooks). We must:
+
+- take in 1 TB of events per day
+- not process the same event twice when a sender retries
+- keep every event safe, even if downstream services crash
+
+If a sender does not get our 200, it sends the event again. This can happen even when we saved the event, because our 200 can get lost. After we reply 200, the sender will usually not send it again. From then on, losing the event is our fault.
+
+**Same event** means same sender and same event ID. Two senders can use the same ID, so the ID alone is not enough.
+
+**Our promise:** we give every event to downstream at least once, always with the same ID. We cannot promise exactly once for actions outside our system.
+
+Assumptions:
+
+- An average event is 1 KB **(A)**.
+- Senders retry for up to 3 days **(A)**. Some retry for less time, and some do not retry at all.
+
+## 2. Scale numbers
+
+| Item | Number | How |
+|---|---|---|
+| Data rate | about 11.6 MB/sec | 1 TB / 86,400 sec |
+| Events per day | about 1 billion | 1 KB per event **(A)** |
+| Average rate | about 12,000 events/sec | 1 billion / 86,400 |
+| Peak rate | about 60,000 events/sec | 5x average **(A)** |
+| Kafka partitions | 100 | our choice |
+| Rate per partition | about 116 events/sec | average rate / 100 |
+| S3 files per day | about 144,000 | each partition closes a file every 60 sec |
+| Events per file | about 7,000 | 116 x 60 |
+| Kafka disk | about 9 TB | 1 TB x 3 days x 3 copies |
+| ID storage | about 1.4 TB | 1 billion x 200 bytes **(A)** x 7 days |
+
+**Why IDs are kept for 7 days:** 3 days of sender retry **(A)** + 3 days of Kafka retention + 1 day of maximum wait in the S3 backup.
+
+## 3. Final flow
+
+```mermaid
+flowchart TD
+    S[Senders] --&gt;|event| R[Receiver&lt;br/&gt;checks signature]
+    R --&gt;|normal path| K[Kafka&lt;br/&gt;3 copies in 3 zones]
+    R --&gt;|Kafka is failing| B[S3 backup folder]
+    B --&gt; J[Backup job]
+    J --&gt;|puts events back| K
+    K --&gt; W[Worker&lt;br/&gt;makes batches, removes duplicates]
+    W &lt;--&gt;|event IDs and file rows| D[(DynamoDB)]
+    W --&gt;|one file per batch| F[S3 event files]
+    W --&gt;|bad events| Q[S3 dead letter folder]
+    Q --&gt;|replay after fix| K
+    F --&gt;|only files marked done| C[Downstream services]
+```
+
+- **Receiver:** checks the event, saves it, then replies.
+- **Kafka:** holds events safely until the worker saves them.
+- **Worker:** groups events, removes duplicates and writes files to S3.
+- **DynamoDB:** stores event IDs, one row per file, and the try count of each batch.
+
+## 4. Journey of one event
+
+1. The sender sends an event. The receiver checks the signature. A fake sender gets 401 and nothing is saved.
+2. If the event has no ID, the receiver uses a hash of the body as the ID.
+3. The receiver writes the event to Kafka. The key is sender + event ID, so all copies of an event go to the same partition.
+4. The receiver replies 200 only after at least 2 brokers have the event. It waits at most 2 seconds. If Kafka does not confirm, it uses the S3 backup (section 6).
+5. The worker reads events from one partition and makes a batch. The batch closes at 10,000 events or after 60 seconds.
+6. The worker saves a file row in DynamoDB: topic, partition, start offset, end offset, status `writing`. It does this for every batch, before writing the file.
+7. The worker checks the IDs and skips duplicates.
+8. The worker writes one S3 file. The name is topic + partition + start and end offset. Then it sets the row to `done`.
+9. The worker saves the IDs in DynamoDB with their position (topic, partition, offset).
+10. The worker commits the Kafka offset. Only then does it start checking the next batch.
+11. Downstream services read only files marked `done`.
+
+## 5. Duplicates and crashes
+
+### How duplicates are found
+
+- **Inside one batch:** the worker keeps a hashset of IDs in memory. The second copy is skipped.
+- **Across batches:** the worker looks up the ID in DynamoDB.
+  - Not found: it is a new event. Keep it.
+  - Found with the **same** position: the worker is retrying its own batch. Keep it.
+  - Found with a **different** position: it is a real duplicate. Skip it.
+- **Events without an ID:** two real events can have the same body, so we do not drop the second one. We mark it &quot;maybe duplicate&quot; and give it its own ID: hash + partition + offset.
+
+The position check matters. Without it, a retry would see its own IDs, treat them as duplicates, and replace a good file with a smaller one. That would lose data.
+
+### Why a retry makes the same file
+
+A decision based on time cannot be repeated. After a crash, more events may have arrived. So the worker saves the end offset before it writes the file. The retry reads that row and closes at the same offset. It writes the same events to the same file name.
+
+The row is saved only if it does not exist. If two workers handle the same batch, the first row wins and both use it.
+
+### What happens in each crash case
+
+| Crash point | What happens next |
+|---|---|
+| Receiver crashes after Kafka saved the event, before the 200 | The sender retries. The worker skips the copy. |
+| Worker crashes before the file row is saved | Nothing was saved. The worker starts again from the last committed offset. |
+| Worker crashes after the row, before the file | The retry reads the row, uses the same end offset and writes the file. |
+| Worker crashes after the file, before `done` | The retry writes the same file again with the same name. |
+| Worker crashes after `done`, before all IDs are saved | The retry must still finish saving the IDs before it commits. |
+| Worker crashes after the IDs, before the commit | The IDs have the same position, so nothing is skipped by mistake. The worker commits. |
+| Backup job crashes after Kafka confirmed, before deleting the backup file | The events go to Kafka again. The worker skips the copies. |
+
+Events without an ID are the exception. Their copies are kept and marked &quot;maybe duplicate&quot;.
+
+## 6. Failures
+
+### Kafka
+
+- **One broker dies:** nothing is lost. At least one other broker has the event.
+- **Kafka is slow or down:** after 2 seconds the receiver uses the S3 backup. It groups events for about 100 ms, writes one file, then replies 200 to all of them.
+- **Kafka keeps failing:** after a few failures the receiver stops trying Kafka for some time and writes straight to S3.
+- **Kafka is back:** the backup job puts the events into Kafka. It deletes a backup file only after Kafka confirms. We get an alert if the job stops or if files get old.
+- **Kafka and S3 are both down:** the receiver replies 503 and the sender must retry.
+- **More partitions are needed:** we do not change the partition count, because that would send copies to different partitions. We make a new topic with the version in its name, such as `events-v2`. We move all receivers first, read v1 until it is empty, then start the v2 worker.
+
+Two client settings protect us. Auto commit is off, so an offset is never committed before the S3 save. The start position is `earliest`, so a new worker does not skip events already in the topic.
+
+### S3
+
+The worker waits and events stay in Kafka for up to 3 days. Receivers still work because they write to Kafka.
+
+### DynamoDB
+
+The worker waits, the same as for S3. We chose to stop and not continue, because a delay is easier to fix than duplicates. If a batch call handles only some items, the worker retries the rest until none are left.
+
+### Worker falls behind
+
+Kafka deletes events after 3 days, even if they were not saved. We get an alert when the oldest unsaved event is 2 hours old.
+
+### Bad events
+
+A bad event is one that crashes the worker. We already replied 200, so we cannot drop it.
+
+1. The worker counts tries per batch in DynamoDB. A count in memory would be lost in the crash.
+2. After 3 failed tries, it goes through the batch one by one to find the bad event.
+3. It saves the bad event in the dead letter folder in S3 and sends an alert.
+4. Only after that save is confirmed does it commit the offset and move on.
+
+The ID of a bad event is **not** saved as processed. If it were, the replay would look like a duplicate and be skipped forever. If S3 or DynamoDB is down, the worker waits and does not count it as a try.
+
+### Downstream crashes
+
+The service reads the file again, so it can see the same event twice. It must make its action safe to repeat. To charge a card, it sends sender + event ID as the idempotency key to the payment provider. Providers do not keep these keys forever, so the service also keeps its own record of charged IDs.
+
+## 7. Choices and tradeoffs
+
+| What I chose | Why | Downside |
+|---|---|---|
+| Reply 200 only after the event is saved | After a 200 the sender will not help us recover it | The sender waits a little longer |
+| Kafka between receiver and worker | Events wait safely when S3 or the worker is down | One more system to run |
+| 3 copies in 3 zones, `acks=all`, min in-sync replicas 2, unclean leader election off | One broker or zone can die without losing events | More disk. If 2 brokers are down, Kafka stops taking writes |
+| S3 backup when Kafka fails | Some senders never retry, so a 503 can lose the event | An extra job to run and watch |
+| Kafka key = sender + event ID | Copies go to one partition, so two workers do not race | Order per sender is lost |
+| 100 fixed partitions | Room to grow without changing the count | Smaller files. Growing past this needs a new topic |
+| Batches of 10,000 events or 60 seconds | One file per event would be 1 billion files per day | Events reach downstream up to about a minute later |
+| File row saved before the file | A retry always closes at the same offset | Extra DynamoDB writes per file, and the worker depends on DynamoDB |
+| DynamoDB for IDs | Confirmed writes are kept in several zones | Slower than Redis, and it is a large cost |
+| Strongly consistent reads | A normal read can miss an ID we just wrote | Costs twice as much as a normal read |
+| Worker stops when DynamoDB is down | A delay is easier to fix than duplicates | Nothing reaches S3 until it is back |
+| Dead letter folder in S3 | Bad events stay until someone fixes them | Someone must fix and replay them |
+
+### Why I started with Redis and then removed it
+
+I first chose Redis for the IDs because it is fast. Then I found these problems:
+
+- **It can lose recent writes when it switches to a replica.** The worker would not know, and duplicates would get through.
+- **Fixing that needed three extra parts:** a check for a changed master, a refill of IDs from Kafka, and a rebuild from S3 if a full shard was lost. Each part had its own failure cases.
+- **It needed a lot of memory.** At that time I planned to keep IDs for 6 days. That is about 1.2 TB, or 2.4 TB with a replica.
+
+The worker checks IDs in batches, so it does not need Redis speed. DynamoDB does not lose confirmed writes, so all three extra parts went away. The downside is that it is a little slower and we pay for every ID.
+
+## 8. Cost
+
+Prices are AWS on-demand list prices for us-east-1, looked up in December 2026. Check them again before using them for a budget.
+
+| Item | How | Cost |
+|---|---|---|
+| DynamoDB writes | 1 billion per day x $0.625 per million | about $625 per day |
+| DynamoDB reads | 1 billion per day x $0.125 per million | about $125 per day |
+| DynamoDB storage | 1.4 TB x $0.25 per GB | about $350 per month |
+| S3 file writes | 144,000 per day x $0.005 per 1,000 | about $0.72 per day |
+| S3 storage | 1 TB x $0.023 per GB | about $23 per month for each day of data we keep |
+
+- **DynamoDB is about $750 per day for reads and writes.** Batch calls do not make it cheaper, because we pay per item.
+- **Batching saves a lot on S3.** One file per event would cost about $5,000 per day in S3 writes.
+- **Not included:** Kafka servers, receiver and worker machines, and network. We also have not decided how long to keep the S3 event files.
+
+Sources: [DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/), [S3 pricing](https://aws.amazon.com/s3/pricing/), [AWS cost example with S3 rates](https://docs.aws.amazon.com/solutions/latest/live-streaming-on-aws-with-amazon-s3/cost-example-1.html)
+
+## 9. Known limits
+
+- **Order is not guaranteed.** &quot;Paid&quot; can arrive before &quot;created&quot;.
+- **Long outages lose data.** If the worker, S3 or DynamoDB is down longer than Kafka retention (3 days), unsaved events are deleted.
+- **Kafka and S3 down together can lose events.** We reply 503, and some senders stop retrying early or never retry.
+- **Late copies are processed again.** This happens if a copy arrives after its ID has expired.
+- **Events without an ID can be processed twice.** We cannot tell a retry from a real second event. Both are kept with different IDs, and the second is marked &quot;maybe duplicate&quot;.
+- **Downstream can still act twice.** This happens if it crashes after the action but before recording it, and restarts after the provider's key has expired.
+</pre></details>
+<details data-n="35"><summary>Tool call: Write</summary><h4>file_path</h4><pre>/Users/[name]/myproject/webhook-design/README.md</pre><h4>content</h4><pre># Webhook Design
+
+A system design for taking in 1 TB of webhook events per day. It removes duplicate retries and keeps events safe when downstream services crash.
+
+- [design.md](design.md): the design document
+- [chat-history/](chat-history/): the full AI chat history in HTML (added at the end)
+</pre></details>
+<details data-n="36"><summary>Tool result: Write</summary><pre>File created successfully at: /Users/[name]/myproject/webhook-design/design.md (file state is current in your context — no need to Read it back)</pre></details>
+<details data-n="37"><summary>Tool result: Write</summary><pre>File created successfully at: /Users/[name]/myproject/webhook-design/README.md (file state is current in your context — no need to Read it back)</pre></details>
+<details data-n="38"><summary>Tool call: mcp__ccd_turn__update_plan</summary><h4>advance</h4><pre>true</pre></details>
+<details data-n="39"><summary>Tool result: mcp__ccd_turn__update_plan</summary><pre>Plan updated: step 5 of 5 is in progress. App actions available now: verify.</pre></details>
+<details data-n="40"><summary>Tool call: Bash</summary><h4>command</h4><pre>cd /Users/[name]/myproject/webhook-design
+echo &quot;em/en dashes: $(grep -c '[—–]' design.md README.md | tr '\n' ' ')&quot;; wc -w design.md; git status --short; git remote -v
+python3 -c &quot;
+e=1e9;print('evt/s',e/86400,'per part',e/86400/100,'per file',e/86400/100*60,'files',100*1440)
+print('wr',e/1e6*.625,'rd',e/1e6*.125,'stor',1400*.25,'put',144000/1000*.005,'put1',e/1000*.005,'ids TB',e*200*7/1e12,'redis',e*200*6/1e12)&quot;
+D=/private/tmp/claude-501/s/315371140844/scratchpad/mm; mkdir -p $D &amp;&amp; cd $D
+awk '/^```mermaid/{f=1;next}/^```/{f=0}f' /Users/[name]/myproject/webhook-design/design.md &gt; d.mmd
+npm init -y &gt;/dev/null 2&gt;&amp;1; npm i mermaid jsdom --silent --ignore-scripts 2&gt;&amp;1 | tail -3
+cat &gt; p.mjs &lt;&lt;'E'
+import {JSDOM} from 'jsdom';import fs from 'fs';
+const w=new JSDOM('').window;globalThis.window=w;globalThis.document=w.document;
+const m=(await import('mermaid')).default;
+console.log('mermaid parse:',JSON.stringify(await m.parse(fs.readFileSync('d.mmd','utf8'))));
+E
+node p.mjs</pre><h4>description</h4><pre>Check the numbers, wording rules and diagram syntax</pre></details>
+<details data-n="41"><summary>Tool result: Bash</summary><pre>em/en dashes: design.md:0 README.md:0 
+    2465 design.md
+?? README.md
+?? chat-history/
+?? design.md
+evt/s 11574.074074074075 per part 115.74074074074075 per file 6944.444444444445 files 144000
+wr 625.0 rd 125.0 stor 350.0 put 0.72 put1 5000.0 ids TB 1.4 redis 1.2
+mermaid parse: {&quot;diagramType&quot;:&quot;flowchart-v2&quot;,&quot;config&quot;:{},&quot;warnings&quot;:[]}
+Shell cwd was reset to /Users/[name]/myproject</pre></details>
+<article class="ai" data-n="42"><h2>AI</h2><div class="md"><p>The numbers and diagram check out, but it&#39;s longer than your 3 to 4 pages, so I&#39;m trimming the repeated parts.</p>
+</div></article>
+<details data-n="43"><summary>Tool call: Bash</summary><h4>command</h4><pre>cd /Users/[name]/myproject/webhook-design
+cat &gt; /private/tmp/claude-501/s/315371140844/scratchpad/trim.py &lt;&lt;'E'
+p='design.md';s=open(p).read()
+def r(a,b):
+    global s
+    assert s.count(a)==1,(s.count(a),a[:60]); s=s.replace(a,b)
+def cut(a,b,new):
+    global s
+    assert s.count(a)==1 and s.count(b)&gt;=1,(a,b)
+    i=s.index(a); j=s.index(b,i); s=s[:i]+new+s[j:]
+cut(&quot;- **Receiver:** checks the event, saves&quot;,&quot;## 4.&quot;,&quot;DynamoDB stores the event IDs, one row per file, and the try count of each batch.\n\n&quot;)
+r(&quot; It does this for every batch, before writing the file.&quot;,&quot; Every batch gets a row before its file is written.&quot;)
+cut(&quot;### What happens in each crash case&quot;,&quot;Events without an ID are the exception.&quot;,&quot;&quot;&quot;### What happens in each crash case
+
+| Crash point | What happens next |
+|---|---|
+| Receiver: after Kafka saved, before the 200 | Sender retries. Worker skips the copy. |
+| Worker: before the file row | Nothing was saved. It starts again from the last committed offset. |
+| Worker: after the row, before the file | Retry closes at the same offset and writes the file. |
+| Worker: after the file, before `done` | Retry writes the same file with the same name. |
+| Worker: after `done`, before all IDs are saved | Retry finishes saving the IDs, then commits. |
+| Worker: after the IDs, before the commit | The IDs have the same position, so nothing is skipped by mistake. It commits. |
+| Backup job: after Kafka confirmed, before the delete | Events go to Kafka again. Worker skips the copies. |
+
+&quot;&quot;&quot;)
+cut(&quot;- **One broker dies:**&quot;,&quot;### S3\n&quot;,&quot;&quot;&quot;- **One broker dies:** nothing is lost. Another broker has the event.
+- **Kafka is slow or down:** after 2 seconds the receiver uses the S3 backup. It groups events for about 100 ms, writes one file, then replies 200 to all of them. After a few failures it skips Kafka for some time and goes straight to S3.
+- **Kafka is back:** the backup job puts the events into Kafka and deletes a backup file only after Kafka confirms. We get an alert if the job stops or files get old.
+- **Kafka and S3 are both down:** the receiver replies 503 and the sender must retry.
+- **More partitions are needed:** changing the count would send copies to different partitions. So we make a new topic with the version in its name, such as `events-v2`. We move all receivers first, read v1 until it is empty, then start the v2 worker.
+
+Auto commit is off, so an offset is never committed before the S3 save. The start position is `earliest`, so a new worker does not skip events already in the topic.
+
+&quot;&quot;&quot;)
+cut(&quot;### S3\n&quot;,&quot;### Bad events&quot;,&quot;&quot;&quot;### S3 or DynamoDB
+
+The worker waits and events stay in Kafka for up to 3 days. Receivers still work. If a DynamoDB batch call handles only some items, the worker retries the rest until none are left.
+
+Kafka deletes events after 3 days even if they were not saved. We get an alert when the oldest unsaved event is 2 hours old.
+
+&quot;&quot;&quot;)
+cut(&quot;A bad event is one that crashes&quot;,&quot;### Downstream crashes&quot;,&quot;&quot;&quot;A bad event is one that crashes the worker. We already replied 200, so we cannot drop it.
+
+1. The worker counts tries per batch in DynamoDB, because memory is lost in a crash.
+2. After 3 failed tries, it goes one by one to find the bad event.
+3. It saves the bad event in the S3 dead letter folder and sends an alert.
+4. It commits the offset only after that save is confirmed.
+
+The ID of a bad event is **not** saved as processed. If it were, the replay would look like a duplicate and be skipped forever. If S3 or DynamoDB is down, that does not count as a try.
+
+&quot;&quot;&quot;)
+cut(&quot;I first chose Redis for the IDs&quot;,&quot;## 8.&quot;,&quot;&quot;&quot;I first chose Redis because it is fast. Then I found these problems:
+
+- **It can lose recent writes when it switches to a replica.** The worker would not know, and duplicates would get through.
+- **Fixing that needed three extra parts:** a check for a changed master, a refill of IDs from Kafka, and a rebuild from S3.
+- **It needed a lot of memory.** With the 6 days I planned then, it was about 1.2 TB, or 2.4 TB with a replica.
+
+The worker checks IDs in batches, so it does not need Redis speed. DynamoDB does not lose confirmed writes, so all three extra parts went away. The downside is that it is a little slower and we pay for every ID.
+
+&quot;&quot;&quot;)
+r(&quot;Nothing reaches S3 until it is back&quot;,&quot;No new files until it is back&quot;)
+open(p,'w').write(s)
+E
+python3 /private/tmp/claude-501/s/315371140844/scratchpad/trim.py &amp;&amp; wc -w design.md
+echo &quot;prose words: $(awk '/^```/{f=!f;next}!f' design.md | sed 's/](http[^)]*)//g' | tr -c &quot;A-Za-z0-9.,'%\$\n&quot; ' ' | wc -w)&quot;
+grep -c '[—–]' design.md; cat design.md</pre><h4>description</h4><pre>Shorten the design document and recheck it</pre></details>
+<details data-n="44"><summary>Tool result: Bash</summary><pre>    2319 design.md
+prose words:     2066
+0
+# Webhook Ingestion Design: 1 TB per Day
+
+Numbers marked **(A)** are assumptions. They are not measured.
+
+## 1. Problem and assumptions
+
+Many senders send us small events (webhooks). We must:
+
+- take in 1 TB of events per day
+- not process the same event twice when a sender retries
+- keep every event safe, even if downstream services crash
+
+If a sender does not get our 200, it sends the event again. This can happen even when we saved the event, because our 200 can get lost. After we reply 200, the sender will usually not send it again. From then on, losing the event is our fault.
+
+**Same event** means same sender and same event ID. Two senders can use the same ID, so the ID alone is not enough.
+
+**Our promise:** we give every event to downstream at least once, always with the same ID. We cannot promise exactly once for actions outside our system.
+
+Assumptions:
+
+- An average event is 1 KB **(A)**.
+- Senders retry for up to 3 days **(A)**. Some retry for less time, and some do not retry at all.
+
+## 2. Scale numbers
+
+| Item | Number | How |
+|---|---|---|
+| Data rate | about 11.6 MB/sec | 1 TB / 86,400 sec |
+| Events per day | about 1 billion | 1 KB per event **(A)** |
+| Average rate | about 12,000 events/sec | 1 billion / 86,400 |
+| Peak rate | about 60,000 events/sec | 5x average **(A)** |
+| Kafka partitions | 100 | our choice |
+| Rate per partition | about 116 events/sec | average rate / 100 |
+| S3 files per day | about 144,000 | each partition closes a file every 60 sec |
+| Events per file | about 7,000 | 116 x 60 |
+| Kafka disk | about 9 TB | 1 TB x 3 days x 3 copies |
+| ID storage | about 1.4 TB | 1 billion x 200 bytes **(A)** x 7 days |
+
+**Why IDs are kept for 7 days:** 3 days of sender retry **(A)** + 3 days of Kafka retention + 1 day of maximum wait in the S3 backup.
+
+## 3. Final flow
+
+```mermaid
+flowchart TD
+    S[Senders] --&gt;|event| R[Receiver&lt;br/&gt;checks signature]
+    R --&gt;|normal path| K[Kafka&lt;br/&gt;3 copies in 3 zones]
+    R --&gt;|Kafka is failing| B[S3 backup folder]
+    B --&gt; J[Backup job]
+    J --&gt;|puts events back| K
+    K --&gt; W[Worker&lt;br/&gt;makes batches, removes duplicates]
+    W &lt;--&gt;|event IDs and file rows| D[(DynamoDB)]
+    W --&gt;|one file per batch| F[S3 event files]
+    W --&gt;|bad events| Q[S3 dead letter folder]
+    Q --&gt;|replay after fix| K
+    F --&gt;|only files marked done| C[Downstream services]
+```
+
+DynamoDB stores the event IDs, one row per file, and the try count of each batch.
+
+## 4. Journey of one event
+
+1. The sender sends an event. The receiver checks the signature. A fake sender gets 401 and nothing is saved.
+2. If the event has no ID, the receiver uses a hash of the body as the ID.
+3. The receiver writes the event to Kafka. The key is sender + event ID, so all copies of an event go to the same partition.
+4. The receiver replies 200 only after at least 2 brokers have the event. It waits at most 2 seconds. If Kafka does not confirm, it uses the S3 backup (section 6).
+5. The worker reads events from one partition and makes a batch. The batch closes at 10,000 events or after 60 seconds.
+6. The worker saves a file row in DynamoDB: topic, partition, start offset, end offset, status `writing`. Every batch gets a row before its file is written.
+7. The worker checks the IDs and skips duplicates.
+8. The worker writes one S3 file. The name is topic + partition + start and end offset. Then it sets the row to `done`.
+9. The worker saves the IDs in DynamoDB with their position (topic, partition, offset).
+10. The worker commits the Kafka offset. Only then does it start checking the next batch.
+11. Downstream services read only files marked `done`.
+
+## 5. Duplicates and crashes
+
+### How duplicates are found
+
+- **Inside one batch:** the worker keeps a hashset of IDs in memory. The second copy is skipped.
+- **Across batches:** the worker looks up the ID in DynamoDB.
+  - Not found: it is a new event. Keep it.
+  - Found with the **same** position: the worker is retrying its own batch. Keep it.
+  - Found with a **different** position: it is a real duplicate. Skip it.
+- **Events without an ID:** two real events can have the same body, so we do not drop the second one. We mark it &quot;maybe duplicate&quot; and give it its own ID: hash + partition + offset.
+
+The position check matters. Without it, a retry would see its own IDs, treat them as duplicates, and replace a good file with a smaller one. That would lose data.
+
+### Why a retry makes the same file
+
+A decision based on time cannot be repeated. After a crash, more events may have arrived. So the worker saves the end offset before it writes the file. The retry reads that row and closes at the same offset. It writes the same events to the same file name.
+
+The row is saved only if it does not exist. If two workers handle the same batch, the first row wins and both use it.
+
+### What happens in each crash case
+
+| Crash point | What happens next |
+|---|---|
+| Receiver: after Kafka saved, before the 200 | Sender retries. Worker skips the copy. |
+| Worker: before the file row | Nothing was saved. It starts again from the last committed offset. |
+| Worker: after the row, before the file | Retry closes at the same offset and writes the file. |
+| Worker: after the file, before `done` | Retry writes the same file with the same name. |
+| Worker: after `done`, before all IDs are saved | Retry finishes saving the IDs, then commits. |
+| Worker: after the IDs, before the commit | The IDs have the same position, so nothing is skipped by mistake. It commits. |
+| Backup job: after Kafka confirmed, before the delete | Events go to Kafka again. Worker skips the copies. |
+
+Events without an ID are the exception. Their copies are kept and marked &quot;maybe duplicate&quot;.
+
+## 6. Failures
+
+### Kafka
+
+- **One broker dies:** nothing is lost. Another broker has the event.
+- **Kafka is slow or down:** after 2 seconds the receiver uses the S3 backup. It groups events for about 100 ms, writes one file, then replies 200 to all of them. After a few failures it skips Kafka for some time and goes straight to S3.
+- **Kafka is back:** the backup job puts the events into Kafka and deletes a backup file only after Kafka confirms. We get an alert if the job stops or files get old.
+- **Kafka and S3 are both down:** the receiver replies 503 and the sender must retry.
+- **More partitions are needed:** changing the count would send copies to different partitions. So we make a new topic with the version in its name, such as `events-v2`. We move all receivers first, read v1 until it is empty, then start the v2 worker.
+
+Auto commit is off, so an offset is never committed before the S3 save. The start position is `earliest`, so a new worker does not skip events already in the topic.
+
+### S3 or DynamoDB
+
+The worker waits and events stay in Kafka for up to 3 days. Receivers still work. If a DynamoDB batch call handles only some items, the worker retries the rest until none are left.
+
+Kafka deletes events after 3 days even if they were not saved. We get an alert when the oldest unsaved event is 2 hours old.
+
+### Bad events
+
+A bad event is one that crashes the worker. We already replied 200, so we cannot drop it.
+
+1. The worker counts tries per batch in DynamoDB, because memory is lost in a crash.
+2. After 3 failed tries, it goes one by one to find the bad event.
+3. It saves the bad event in the S3 dead letter folder and sends an alert.
+4. It commits the offset only after that save is confirmed.
+
+The ID of a bad event is **not** saved as processed. If it were, the replay would look like a duplicate and be skipped forever. If S3 or DynamoDB is down, that does not count as a try.
+
+### Downstream crashes
+
+The service reads the file again, so it can see the same event twice. It must make its action safe to repeat. To charge a card, it sends sender + event ID as the idempotency key to the payment provider. Providers do not keep these keys forever, so the service also keeps its own record of charged IDs.
+
+## 7. Choices and tradeoffs
+
+| What I chose | Why | Downside |
+|---|---|---|
+| Reply 200 only after the event is saved | After a 200 the sender will not help us recover it | The sender waits a little longer |
+| Kafka between receiver and worker | Events wait safely when S3 or the worker is down | One more system to run |
+| 3 copies in 3 zones, `acks=all`, min in-sync replicas 2, unclean leader election off | One broker or zone can die without losing events | More disk. If 2 brokers are down, Kafka stops taking writes |
+| S3 backup when Kafka fails | Some senders never retry, so a 503 can lose the event | An extra job to run and watch |
+| Kafka key = sender + event ID | Copies go to one partition, so two workers do not race | Order per sender is lost |
+| 100 fixed partitions | Room to grow without changing the count | Smaller files. Growing past this needs a new topic |
+| Batches of 10,000 events or 60 seconds | One file per event would be 1 billion files per day | Events reach downstream up to about a minute later |
+| File row saved before the file | A retry always closes at the same offset | Extra DynamoDB writes per file, and the worker depends on DynamoDB |
+| DynamoDB for IDs | Confirmed writes are kept in several zones | Slower than Redis, and it is a large cost |
+| Strongly consistent reads | A normal read can miss an ID we just wrote | Costs twice as much as a normal read |
+| Worker stops when DynamoDB is down | A delay is easier to fix than duplicates | No new files until it is back |
+| Dead letter folder in S3 | Bad events stay until someone fixes them | Someone must fix and replay them |
+
+### Why I started with Redis and then removed it
+
+I first chose Redis because it is fast. Then I found these problems:
+
+- **It can lose recent writes when it switches to a replica.** The worker would not know, and duplicates would get through.
+- **Fixing that needed three extra parts:** a check for a changed master, a refill of IDs from Kafka, and a rebuild from S3.
+- **It needed a lot of memory.** With the 6 days I planned then, it was about 1.2 TB, or 2.4 TB with a replica.
+
+The worker checks IDs in batches, so it does not need Redis speed. DynamoDB does not lose confirmed writes, so all three extra parts went away. The downside is that it is a little slower and we pay for every ID.
+
+## 8. Cost
+
+Prices are AWS on-demand list prices for us-east-1, looked up in December 2026. Check them again before using them for a budget.
+
+| Item | How | Cost |
+|---|---|---|
+| DynamoDB writes | 1 billion per day x $0.625 per million | about $625 per day |
+| DynamoDB reads | 1 billion per day x $0.125 per million | about $125 per day |
+| DynamoDB storage | 1.4 TB x $0.25 per GB | about $350 per month |
+| S3 file writes | 144,000 per day x $0.005 per 1,000 | about $0.72 per day |
+| S3 storage | 1 TB x $0.023 per GB | about $23 per month for each day of data we keep |
+
+- **DynamoDB is about $750 per day for reads and writes.** Batch calls do not make it cheaper, because we pay per item.
+- **Batching saves a lot on S3.** One file per event would cost about $5,000 per day in S3 writes.
+- **Not included:** Kafka servers, receiver and worker machines, and network. We also have not decided how long to keep the S3 event files.
+
+Sources: [DynamoDB pricing](https://aws.amazon.com/dynamodb/pricing/), [S3 pricing](https://aws.amazon.com/s3/pricing/), [AWS cost example with S3 rates](https://docs.aws.amazon.com/solutions/latest/live-streaming-on-aws-with-amazon-s3/cost-example-1.html)
+
+## 9. Known limits
+
+- **Order is not guaranteed.** &quot;Paid&quot; can arrive before &quot;created&quot;.
+- **Long outages lose data.** If the worker, S3 or DynamoDB is down longer than Kafka retention (3 days), unsaved events are deleted.
+- **Kafka and S3 down together can lose events.** We reply 503, and some senders stop retrying early or never retry.
+- **Late copies are processed again.** This happens if a copy arrives after its ID has expired.
+- **Events without an ID can be processed twice.** We cannot tell a retry from a real second event. Both are kept with different IDs, and the second is marked &quot;maybe duplicate&quot;.
+- **Downstream can still act twice.** This happens if it crashes after the action but before recording it, and restarts after the provider's key has expired.</pre></details>
+<article class="ai" data-n="45"><h2>AI</h2><div class="md"><p>The local repo is ready, with <a href="../design.md">design.md</a>, <a href="../README.md">README.md</a> and an empty <code>chat-history</code> folder. Nothing is committed or pushed. The numbers and the Mermaid syntax check out, but I haven&#39;t looked at the diagram rendered.</p>
+<p>The doc is about 2,000 words, so probably 4 to 5 pages, slightly over your target. To shorten it, cut rows from the choices table first.</p>
+<p><strong>Your answers in the doc:</strong> 1 day of backup wait (so IDs are kept for 7 days), 100 partitions, the DLQ in an S3 folder, and a 5x peak.</p>
+<p><strong>Check these before you submit:</strong></p>
+<ol>
+<li><strong>Your &quot;maybe duplicate&quot; fix has a cost.</strong> If a sender retries an event with no ID, the copy now gets its own ID, so downstream can process it twice. It&#39;s in known limits, but expect a question about it.</li>
+<li><strong>S3 file retention was never decided.</strong> The doc says so, and gives the cost as about $23 per month for each day of data kept.</li>
+<li><strong>Kafka, server and network costs are not included.</strong> We never discussed them, and the doc says that too.</li>
+<li><strong>Confirm the S3 prices.</strong> DynamoDB is about $750/day, using rates from AWS&#39;s pricing page. The S3 rates came from an AWS example page that may be old.</li>
+</ol>
+<p>Sources: <a href="https://aws.amazon.com/dynamodb/pricing/">DynamoDB pricing</a>, <a href="https://aws.amazon.com/s3/pricing/">S3 pricing</a>, <a href="https://docs.aws.amazon.com/solutions/latest/live-streaming-on-aws-with-amazon-s3/cost-example-1.html">AWS cost example with S3 rates</a></p>
+<p>Want me to commit these files locally, without pushing?</p>
+</div></article>
+<article class="user" data-n="46"><h2>User</h2><div class="raw">Commit locally
+Commits the design doc, README and empty chat-history folder. No push</div></article>
+<details data-n="47"><summary>Tool call: Bash</summary><h4>command</h4><pre>git add README.md design.md chat-history/.gitkeep &amp;&amp; git commit -q -m &quot;Add webhook ingestion design document&quot; &amp;&amp; git log --stat -1 &amp;&amp; git status --short &amp;&amp; git remote -v</pre><h4>description</h4><pre>Commit the design files locally</pre></details>
+<details data-n="48"><summary>Tool result: Bash</summary><pre>commit 7a5429c1663e2820ca9ae06e7606ab8c78b3aea1
+Author: [name] &lt;[email]&gt;
+Date:   [removed]
+
+    Add webhook ingestion design document
+
+ README.md             |   6 ++
+ chat-history/.gitkeep |   0
+ design.md             | 192 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 198 insertions(+)</pre></details>
+<article class="ai" data-n="49"><h2>AI</h2><div class="md"><p>Committed locally on <code>main</code> as <code>7a5429c</code>: the design doc, README and empty <code>chat-history</code> folder. Nothing was pushed, and the repo has no remote.</p>
+<p>Git has no email set up here, so the commit author is <code>[email]</code>. GitHub won&#39;t link that commit to your account. If you want it linked, set your email before you push, and I can then update this commit to use it.</p>
+<p>When you&#39;re done with changes, tell me and I&#39;ll do step 3, the HTML chat history.</p>
+</div></article>
+<article class="user" data-n="50"><h2>User</h2><div class="raw">push to remote as well</div></article>
+<article class="ai" data-n="51"><h2>AI</h2><div class="md"><p>No remote exists yet, so I&#39;m checking your GitHub setup first.</p>
+</div></article>
+<details data-n="52"><summary>Tool call: Bash</summary><h4>command</h4><pre>git status -sb; git log --format='%h %an &lt;%ae&gt; %s'; git remote -v; git config --global --get user.email; gh auth status 2&gt;&amp;1 | grep -v -i token; U=$(gh api user --jq .login); echo &quot;login: $U&quot;; gh api user --jq '&quot;noreply: \(.id)+\(.login)@users.noreply.github.com&quot;'; gh repo view &quot;$U/webhook-design&quot; --json url,visibility,isEmpty 2&gt;&amp;1; gh repo list --limit 8 --json name,visibility</pre></details>
+<details data-n="53"><summary>Tool result: Bash</summary><pre>## main
+7a5429c [name] &lt;[email]&gt; Add webhook ingestion design document
+github.com
+  ✓ Logged in to github.com account [name] (keyring)
+  - Active account: true
+  - Git operations protocol: https
+login: [name]
+noreply: [email]
+GraphQL: Could not resolve to a Repository with the name '[name]/webhook-design'. (repository)
+[list of other repositories, not included]</pre></details>
+<details data-n="54" open><summary>AI asked questions</summary><h4>questions</h4><pre>[
+  {
+    &quot;question&quot;: &quot;There is no webhook-design repo on your GitHub account ([name]) yet, so I need to create one to push to. Should it be private or public?&quot;,
+    &quot;header&quot;: &quot;Visibility&quot;,
+    &quot;multiSelect&quot;: false,
+    &quot;options&quot;: [
+      {
+        &quot;label&quot;: &quot;Private (Recommended)&quot;,
+        &quot;description&quot;: &quot;Only you and people you invite can see it. You can make it public after the chat history is added and checked.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;Public&quot;,
+        &quot;description&quot;: &quot;Anyone can see it as soon as I push.&quot;
+      }
+    ]
+  },
+  {
+    &quot;question&quot;: &quot;The commit's author email is your Mac's local name, so GitHub won't link it to your account. Should I fix that before pushing? This rewrites the one local commit and sets the email for this repo only.&quot;,
+    &quot;header&quot;: &quot;Commit email&quot;,
+    &quot;multiSelect&quot;: false,
+    &quot;options&quot;: [
+      {
+        &quot;label&quot;: &quot;GitHub noreply email (Recommended)&quot;,
+        &quot;description&quot;: &quot;Uses [email]. The commit links to your account and your real email stays hidden.&quot;
+      },
+      {
+        &quot;label&quot;: &quot;Leave as it is&quot;,
+        &quot;description&quot;: &quot;Pushes the commit unchanged. It shows your name but isn't linked to your GitHub account.&quot;
+      }
+    ]
+  }
+]</pre></details>
+<details data-n="55" open><summary>User answered</summary><pre>Your questions have been answered: &quot;There is no webhook-design repo on your GitHub account ([name]) yet, so I need to create one to push to. Should it be private or public?&quot;=&quot;Public&quot;, &quot;The commit's author email is your Mac's local name, so GitHub won't link it to your account. Should I fix that before pushing? This rewrites the one local commit and sets the email for this repo only.&quot;=&quot;GitHub noreply email (Recommended)&quot;. You can now continue with these answers in mind.</pre></details>
+<details data-n="56"><summary>Tool call: Bash</summary><h4>command</h4><pre>git config user.email &quot;[email]&quot; &amp;&amp; git commit -q --amend --reset-author --no-edit &amp;&amp; git log --format='%h %an &lt;%ae&gt; %s' &amp;&amp; git ls-files &amp;&amp; gh repo create webhook-design --public --source=. --remote=origin --push 2&gt;&amp;1; echo &quot;---&quot;; git status -sb; gh repo view [name]/webhook-design --json url,visibility,defaultBranchRef --jq '.url, .visibility, .defaultBranchRef.name'; echo &quot;remote: $(git ls-remote origin main)&quot;; git rev-parse HEAD</pre><h4>description</h4><pre>Fix commit email, create public GitHub repo and push</pre></details>
+<details data-n="57"><summary>Tool result: Bash</summary><pre>dc73a2e [name] &lt;[email]&gt; Add webhook ingestion design document
+README.md
+chat-history/.gitkeep
+design.md
+https://github.com/[name]/webhook-design
+To https://github.com/[name]/webhook-design.git
+ * [new branch]      HEAD -&gt; main
+branch 'main' set up to track 'origin/main'.
+---
+## main...origin/main
+https://github.com/[name]/webhook-design
+PUBLIC
+main
+remote: dc73a2e78d3eba050ed6301e18525cfb96b37d69	refs/heads/main
+dc73a2e78d3eba050ed6301e18525cfb96b37d69</pre></details>
+<article class="ai" data-n="58"><h2>AI</h2><div class="md"><p>Pushed. The public repo is at <span>https://github.com/[name]/webhook-design</span>, and <code>main</code> there matches your local copy.</p>
+<p>I fixed the author email first, so the commit is now <code>dc73a2e</code> instead of <code>7a5429c</code>. The new email is set for this repo only.</p>
+<p><strong>Still to do:</strong></p>
+<ul>
+<li><strong>Check the diagram:</strong> open <span>design.md on GitHub</span> and make sure it displays properly. I only checked its syntax.</li>
+<li><strong>Chat history:</strong> the README links to this folder, but it&#39;s empty for now. The repo is public, so the export will be too. This chat includes private details, such as your email and notes about your other projects and interviews in the background context. When we do step 3, I&#39;ll leave that background out and show you the file before pushing it.</li>
+</ul>
+</div></article>
+</main></body></html>
